@@ -4,6 +4,22 @@ import { defaultSdk, mock } from './utils.js';
 import { success, unauthorized } from './resources/auth.js';
 import { isConnectionError } from '../lib/util.js';
 
+/**
+ * @returns {object} credentials of the default SDK without requested scopes
+ */
+function credentials() {
+    const rest = { ...defaultSdk().auth.authObject };
+    delete rest.scope;
+    return rest;
+}
+
+/**
+ * @returns {(string | undefined)[]} scope parameter of each token request so far
+ */
+function tokenRequestScopes() {
+    return mock.history.post.map((request) => JSON.parse(request.data).scope);
+}
+
 describe('auth', function () {
     afterEach(function () {
         mock.reset();
@@ -187,6 +203,167 @@ describe('auth', function () {
         assert.equal(cachedAuth.access_token, auth.access_token);
         assert.equal(cachedAuth.expiration, auth.expiration);
         assert.lengthOf(mock.history.post, 0);
+    });
+
+    describe('stored sessions (#543)', function () {
+        it('sets a wall-clock expiration and keeps granted and requested scopes apart', async function () {
+            mock.onPost(success.url).reply(success.status, success.response);
+            const before = Date.now();
+            const auth = await defaultSdk().auth.getAccessToken();
+            const after = Date.now();
+
+            assert.isAtLeast(auth.expiration, before + success.response.expires_in * 1000);
+            assert.isAtMost(auth.expiration, after + success.response.expires_in * 1000);
+            assert.equal(auth.scope, success.response.scope);
+            assert.deepEqual(auth.requested_scope, defaultSdk().auth.authObject.scope);
+        });
+
+        it('refreshes a stored session whose wall-clock expiration has passed', async function () {
+            mock.onPost(success.url).reply(success.status, success.response);
+            const sdk = new SDK({
+                ...credentials(),
+                access_token: 'STALE',
+                expiration: Date.now() - 1000,
+                scope: success.response.scope,
+                requested_scope: [],
+            });
+
+            const auth = await sdk.auth.getAccessToken();
+
+            assert.lengthOf(mock.history.post, 1);
+            assert.equal(auth.access_token, success.response.access_token);
+        });
+
+        it('refreshes a stored session shortly before its expiration', async function () {
+            mock.onPost(success.url).reply(success.status, success.response);
+            const sdk = new SDK({
+                ...credentials(),
+                access_token: 'ALMOST_EXPIRED',
+                expiration: Date.now() + 30_000,
+                requested_scope: [],
+            });
+
+            await sdk.auth.getAccessToken();
+
+            assert.lengthOf(mock.history.post, 1);
+        });
+
+        it('reuses a stored session whose wall-clock expiration is in the future', async function () {
+            mock.onPost(success.url).reply(success.status, success.response);
+            const sdk = new SDK({
+                ...credentials(),
+                access_token: 'VALID',
+                expiration: Date.now() + 10 * 60_000,
+                requested_scope: [],
+            });
+
+            const auth = await sdk.auth.getAccessToken();
+
+            assert.lengthOf(mock.history.post, 0);
+            assert.equal(auth.access_token, 'VALID');
+        });
+
+        it('refreshes a session stored by an older version with a process.hrtime expiration', async function () {
+            mock.onPost(success.url).reply(success.status, success.response);
+            const sdk = new SDK({
+                ...credentials(),
+                access_token: 'OLD',
+                expiration: process.hrtime()[0] + 1079,
+            });
+
+            await sdk.auth.getAccessToken();
+
+            assert.lengthOf(mock.history.post, 1);
+        });
+
+        it('does not replay granted scopes on refresh when the caller requested none', async function () {
+            mock.onPost(success.url).reply(success.status, success.response);
+            const sdk = new SDK(credentials(), {
+                eventHandlers: {
+                    // consumers such as mcdev convert the granted scopes on the object they receive
+                    onRefresh: (authObject) => {
+                        authObject.scope = authObject.scope.split(' ');
+                    },
+                },
+            });
+
+            await sdk.auth.getAccessToken();
+            const auth = await sdk.auth.getAccessToken(true);
+
+            assert.deepEqual(tokenRequestScopes(), [undefined, undefined]);
+            assert.isArray(sdk.auth.authObject.scope);
+            assert.deepEqual(auth.requested_scope, []);
+        });
+
+        it('sends the scopes requested by the caller on every refresh', async function () {
+            mock.onPost(success.url).reply(success.status, {
+                ...success.response,
+                scope: 'email_read',
+            });
+            const requested = ['email_read', 'email_write'];
+            const sdk = new SDK({ ...credentials(), scope: requested }, {
+                eventHandlers: {
+                    onRefresh: (authObject) => {
+                        authObject.scope = authObject.scope.split(' ');
+                    },
+                },
+            });
+
+            await sdk.auth.getAccessToken();
+            const auth = await sdk.auth.getAccessToken(true);
+
+            assert.deepEqual(tokenRequestScopes(), [requested.join(' '), requested.join(' ')]);
+            assert.deepEqual(auth.scope, ['email_read']);
+            assert.deepEqual(auth.requested_scope, requested);
+        });
+
+        it('does not replay granted scopes after a stored session is loaded in a new process', async function () {
+            mock.onPost(success.url).reply(success.status, success.response);
+            const first = new SDK(credentials(), {
+                eventHandlers: {
+                    onRefresh: (authObject) => {
+                        authObject.scope = authObject.scope.split(' ');
+                    },
+                },
+            });
+            const stored = structuredClone(await first.auth.getAccessToken());
+            stored.expiration = Date.now() - 1000;
+
+            const second = new SDK(stored);
+            await second.auth.getAccessToken();
+
+            assert.deepEqual(tokenRequestScopes(), [undefined, undefined]);
+        });
+
+        it('accepts a stored session that keeps the granted scopes as a string', async function () {
+            mock.onPost(success.url).reply(success.status, success.response);
+            const stored = structuredClone(await defaultSdk().auth.getAccessToken());
+
+            const sdk = new SDK(stored);
+
+            assert.equal(sdk.auth.authObject.scope, success.response.scope);
+            assert.lengthOf(mock.history.post, 1);
+        });
+
+        it('rejects a requested_scope that is not an array', function () {
+            assert.throws(
+                () => new SDK({ ...credentials(), requested_scope: 'email_read' }),
+                'requested_scope must be in array format'
+            );
+        });
+
+        it('does not expire a token by time when the response has no expires_in', async function () {
+            const response = { ...success.response };
+            delete response.expires_in;
+            mock.onPost(success.url).reply(success.status, response);
+            const sdk = defaultSdk();
+
+            const auth = await sdk.auth.getAccessToken();
+            await sdk.auth.getAccessToken();
+
+            assert.isUndefined(auth.expiration);
+            assert.lengthOf(mock.history.post, 1);
+        });
     });
 
     it('should return an invalid scope type error', async function () {

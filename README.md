@@ -104,6 +104,16 @@ Additionally, an informational catalog of known scopes can be retrieved using `a
 const scopes = sfmc.auth.getSupportedScopes();
 ```
 
+**Reusing a session:** after a token request, the auth object (returned by `auth.getAccessToken()` and passed to `onRefresh`) holds:
+
+| Field | Meaning |
+| --- | --- |
+| `expiration` | Wall-clock expiry in milliseconds since the Unix epoch. The SDK requests a new token about a minute before it. |
+| `scope` | The scopes the server **granted** (space-separated string, as returned by the server). |
+| `requested_scope` | The scopes the caller **requested** (array; empty if none were requested). Only these are sent when the token is refreshed. |
+
+You can store this object and pass it to `new SDK(…)` in a later process: because `requested_scope` is present, the SDK treats `scope` as the granted scopes and never sends them on refresh. Objects without `requested_scope` (fresh credentials, or sessions stored by version 4.0.2 or older) are read as before: a `scope` array is sent as the requested scopes.
+
 ### SOAP
 
 SOAP currently only supports all the standard SOAP action types.
