@@ -1,12 +1,13 @@
 /**
  * @typedef {object} AuthObject - Auth object
- * @property {number} [expiration] - expiration time of token
+ * @property {number} [expiration] - expiration time of token in milliseconds since the Unix epoch
  * @property {string} access_token - access token
  * @property {string} client_id - client id of installed package
  * @property {string} client_secret - client secret of installed package
  * @property {string} auth_url - auth url for the SFMC instance
  * @property {string} account_id - MID of the business unit you want to access
- * @property {string[]} [scope] - array of scopes for the request
+ * @property {string[]} [scope] - array of scopes for the request; after a token request it holds the scopes the server granted
+ * @property {string[]} [requested_scope] - scopes requested by the caller (empty if none), set after a token request
  */
 /**
  * Class which handles authentication logic
@@ -66,7 +67,7 @@ export default class Auth {
  */
 export type AuthObject = {
     /**
-     * - expiration time of token
+     * - expiration time of token in milliseconds since the Unix epoch
      */
     expiration?: number | undefined;
     /**
@@ -90,8 +91,12 @@ export type AuthObject = {
      */
     account_id: string;
     /**
-     * - array of scopes for the request
+     * - array of scopes for the request; after a token request it holds the scopes the server granted
      */
     scope?: string[] | undefined;
+    /**
+     * - scopes requested by the caller (empty if none), set after a token request
+     */
+    requested_scope?: string[] | undefined;
 };
 //# sourceMappingURL=auth.d.ts.map
